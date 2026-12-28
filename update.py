@@ -2,7 +2,7 @@ import os, re, json, html, datetime as dt
 from urllib.parse import quote
 import requests, feedparser
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; AgroDash/1.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; AgroDash/1.1)"}
 PT = "hl=pt-BR&gl=BR&ceid=BR:pt-419"
 EN = "hl=en-US&gl=US&ceid=US:en"
 TOPICS = {
@@ -18,8 +18,17 @@ TOPICS = {
 DIRECT = ["https://www.canalrural.com.br/feed/", "https://globorural.globo.com/rss/ultimas/feed.xml"]
 KEYS = {"Soja": ["soja"], "Milho": ["milho"], "Trigo": ["trigo"], "Boi gordo": ["boi gordo", "arroba"],
         "Boi magro": ["boi magro", "bezerro", "reposição"], "Leite": ["leite", "lácteo"]}
-SYMS = [("Soja CBOT", "ZS=F", "US¢/bushel"), ("Milho CBOT", "ZC=F", "US¢/bushel"), ("Trigo CBOT", "ZW=F", "US¢/bushel"),
-        ("Boi gordo CME", "LE=F", "US¢/lb"), ("Leite Classe III", "DC=F", "US$/cwt"), ("Dólar", "BRL=X", "R$")]
+
+# Fatores de conversão: preço em R$ = cotação * fator * dólar
+# Saca = 60 kg | bushel soja/trigo = 27,2155 kg | bushel milho = 25,4012 kg
+# Arroba = 15 kg | 1 kg = 2,20462 lb | cwt = 45,3592 kg | densidade leite = 1,032 kg/L
+SYMS = [
+    ("Soja (CBOT em R$)", "ZS=F", "R$/saca 60kg", (60 / 27.2155) / 100, 2),
+    ("Milho (CBOT em R$)", "ZC=F", "R$/saca 60kg", (60 / 25.4012) / 100, 2),
+    ("Trigo (CBOT em R$)", "ZW=F", "R$/saca 60kg", (60 / 27.2155) / 100, 2),
+    ("Boi gordo (CME em R$)", "LE=F", "R$/@ (ref. internacional)", (15 * 2.20462) / 100, 2),
+    ("Leite (Classe III em R$)", "DC=F", "R$/litro (ref. internacional)", 1.032 / 45.3592, 3),
+]
 COMMS = ["Soja", "Milho", "Trigo", "Boi gordo", "Boi magro", "Leite"]
 NOW = dt.datetime.now(dt.timezone.utc)
 CUTOFF = NOW - dt.timedelta(days=4)
@@ -75,18 +84,57 @@ def fetch_news():
     return out
 
 
+def get_series(sym):
+    """Retorna lista [(data, fechamento)] dos últimos 30 dias."""
+    r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+                     params={"range": "1mo", "interval": "1d"}, headers=UA, timeout=25).json()
+    res = r["chart"]["result"][0]
+    out = []
+    for ts, c in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]):
+        if c is not None:
+            out.append((dt.datetime.fromtimestamp(ts, dt.timezone.utc).date(), c))
+    return out
+
+
 def fetch_quotes():
     out = []
-    for name, sym, unit in SYMS:
+    fx = []
+    try:
+        fx = get_series("BRL=X")
+    except Exception as ex:
+        print("erro dólar", ex)
+
+    def fx_on(d):
+        v = None
+        for dd, c in fx:
+            if dd <= d:
+                v = c
+            else:
+                break
+        return v if v is not None else (fx[0][1] if fx else None)
+
+    for name, sym, unit, k, nd in SYMS:
         try:
-            r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
-                             params={"range": "1mo", "interval": "1d"}, headers=UA, timeout=25).json()
-            cl = [c for c in r["chart"]["result"][0]["indicators"]["quote"][0]["close"] if c is not None]
-            out.append({"name": name, "symbol": sym, "unit": unit, "price": round(cl[-1], 2),
-                        "chg": (cl[-1] / cl[-2] - 1) * 100, "series": [round(c, 2) for c in cl]})
+            s = get_series(sym)
+            conv = []
+            for d, c in s:
+                f = fx_on(d)
+                if f:
+                    conv.append(c * k * f)
+            if len(conv) < 2:
+                raise ValueError("dados insuficientes")
+            out.append({"name": name, "symbol": sym, "unit": unit, "price": round(conv[-1], nd),
+                        "chg": (conv[-1] / conv[-2] - 1) * 100, "series": [round(c, nd) for c in conv]})
         except Exception as ex:
             print("erro cotação", sym, ex)
             out.append({"name": name, "symbol": sym, "unit": unit, "price": None, "chg": None, "series": []})
+
+    if len(fx) >= 2:
+        cl = [c for _, c in fx]
+        out.append({"name": "Dólar", "symbol": "BRL=X", "unit": "R$", "price": round(cl[-1], 4),
+                    "chg": (cl[-1] / cl[-2] - 1) * 100, "series": [round(c, 4) for c in cl]})
+    else:
+        out.append({"name": "Dólar", "symbol": "BRL=X", "unit": "R$", "price": None, "chg": None, "series": []})
     return out
 
 
@@ -123,6 +171,7 @@ def analyze(news, quotes, weather):
             nw.append(f"{n['id']} [{c}] {n['title']} ({n['source']}, {n['published'][:10]})")
     prompt = f"""Hoje é {dt.datetime.now().strftime('%d/%m/%Y')}. Você é analista sênior de commodities agrícolas para um produtor de Frederico Westphalen (RS), Brasil.
 Use APENAS os dados abaixo. Não invente preços nem números. Se faltar dado, diga que é insuficiente e use confiança baixa.
+IMPORTANTE: as cotações abaixo são bolsas internacionais (CBOT/CME) convertidas para reais; são referência e NÃO o preço físico pago ao produtor no RS, que tem prêmios, frete e base próprios.
 COTAÇÕES: {q}
 CLIMA 7 DIAS (Frederico Westphalen): {w}
 NOTÍCIAS (id [categoria] título):
