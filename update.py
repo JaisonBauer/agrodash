@@ -1,8 +1,8 @@
-import os, re, json, html, datetime as dt
+import os, re, json, html, time, datetime as dt
 from urllib.parse import quote
 import requests, feedparser
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; AgroDash/1.1)"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; AgroDash/1.2)"}
 PT = "hl=pt-BR&gl=BR&ceid=BR:pt-419"
 EN = "hl=en-US&gl=US&ceid=US:en"
 TOPICS = {
@@ -19,9 +19,6 @@ DIRECT = ["https://www.canalrural.com.br/feed/", "https://globorural.globo.com/r
 KEYS = {"Soja": ["soja"], "Milho": ["milho"], "Trigo": ["trigo"], "Boi gordo": ["boi gordo", "arroba"],
         "Boi magro": ["boi magro", "bezerro", "reposição"], "Leite": ["leite", "lácteo"]}
 
-# Fatores de conversão: preço em R$ = cotação * fator * dólar
-# Saca = 60 kg | bushel soja/trigo = 27,2155 kg | bushel milho = 25,4012 kg
-# Arroba = 15 kg | 1 kg = 2,20462 lb | cwt = 45,3592 kg | densidade leite = 1,032 kg/L
 SYMS = [
     ("Soja (CBOT em R$)", "ZS=F", "R$/saca 60kg", (60 / 27.2155) / 100, 2),
     ("Milho (CBOT em R$)", "ZC=F", "R$/saca 60kg", (60 / 25.4012) / 100, 2),
@@ -32,6 +29,7 @@ SYMS = [
 COMMS = ["Soja", "Milho", "Trigo", "Boi gordo", "Boi magro", "Leite"]
 NOW = dt.datetime.now(dt.timezone.utc)
 CUTOFF = NOW - dt.timedelta(days=4)
+GROQ = "https://api.groq.com/openai/v1"
 
 
 def fetch_news():
@@ -85,7 +83,6 @@ def fetch_news():
 
 
 def get_series(sym):
-    """Retorna lista [(data, fechamento)] dos últimos 30 dias."""
     r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
                      params={"range": "1mo", "interval": "1d"}, headers=UA, timeout=25).json()
     res = r["chart"]["result"][0]
@@ -97,8 +94,7 @@ def get_series(sym):
 
 
 def fetch_quotes():
-    out = []
-    fx = []
+    out, fx = [], []
     try:
         fx = get_series("BRL=X")
     except Exception as ex:
@@ -115,9 +111,8 @@ def fetch_quotes():
 
     for name, sym, unit, k, nd in SYMS:
         try:
-            s = get_series(sym)
             conv = []
-            for d, c in s:
+            for d, c in get_series(sym):
                 f = fx_on(d)
                 if f:
                     conv.append(c * k * f)
@@ -151,43 +146,82 @@ def fetch_weather():
         return {"days": []}
 
 
-def groq(messages, model):
-    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-                      headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
-                      json={"model": model, "messages": messages, "temperature": 0.3, "max_tokens": 3500,
-                            "response_format": {"type": "json_object"}}, timeout=120)
-    r.raise_for_status()
-    return json.loads(r.json()["choices"][0]["message"]["content"])
+def list_models():
+    """Descobre os modelos de texto disponíveis na conta Groq."""
+    prefer = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b",
+              "llama-3.1-8b-instant"]
+    try:
+        r = requests.get(GROQ + "/models", headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]}, timeout=30)
+        if r.status_code != 200:
+            print("erro lista modelos", r.status_code, r.text[:300])
+            return prefer
+        ids = [m["id"] for m in r.json().get("data", [])]
+        print("Modelos disponíveis:", ids)
+        bad = ["whisper", "guard", "tts", "playai", "orpheus", "embed", "safeguard"]
+        ids = [i for i in ids if not any(b in i for b in bad)]
+        ordered = [m for m in prefer if m in ids] + [i for i in ids if i not in prefer]
+        return ordered or prefer
+    except Exception as ex:
+        print("erro lista modelos", ex)
+        return prefer
+
+
+def call_groq(messages, model, js=True):
+    body = {"model": model, "messages": messages, "temperature": 0.3, "max_tokens": 3500}
+    if js:
+        body["response_format"] = {"type": "json_object"}
+    r = None
+    for t in range(2):
+        r = requests.post(GROQ + "/chat/completions", headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
+                          json=body, timeout=120)
+        if r.status_code == 429 and t == 0:
+            print("limite atingido, aguardando 30s")
+            time.sleep(30)
+            continue
+        break
+    if r.status_code != 200:
+        print("erro Groq", model, r.status_code, r.text[:500])
+        if js and r.status_code == 400:
+            return call_groq(messages, model, False)
+        raise RuntimeError(f"{model}: {r.status_code}")
+    txt = r.json()["choices"][0]["message"]["content"] or ""
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        raise ValueError("resposta sem JSON")
+    return json.loads(m.group(0))
 
 
 def analyze(news, quotes, weather):
     if not os.environ.get("GROQ_API_KEY"):
         return {"erro": "Chave GROQ_API_KEY não configurada."}
-    q = "; ".join(f"{x['name']}: {x['price']} {x['unit']} ({x['chg']:.2f}% no dia)" for x in quotes if x["price"] is not None)
-    w = "; ".join(f"{d['date']}: {d['tmin']}-{d['tmax']}°C, {d['rain']}mm" for d in weather["days"])
+    q = "; ".join(f"{x['name']}: {x['price']} {x['unit']} ({x['chg']:.1f}%)" for x in quotes if x["price"] is not None)
+    w = "; ".join(f"{d['date'][5:]}: {d['tmin']}-{d['tmax']}C {d['rain']}mm" for d in weather["days"])
     nw = []
     for c in COMMS + ["Geral"]:
-        for n in [n for n in news if n["commodity"] == c][:8]:
-            nw.append(f"{n['id']} [{c}] {n['title']} ({n['source']}, {n['published'][:10]})")
+        for n in [n for n in news if n["commodity"] == c][:6]:
+            nw.append(f"{n['id']} [{c}] {n['title'][:130]} ({n['source']})")
     prompt = f"""Hoje é {dt.datetime.now().strftime('%d/%m/%Y')}. Você é analista sênior de commodities agrícolas para um produtor de Frederico Westphalen (RS), Brasil.
 Use APENAS os dados abaixo. Não invente preços nem números. Se faltar dado, diga que é insuficiente e use confiança baixa.
-IMPORTANTE: as cotações abaixo são bolsas internacionais (CBOT/CME) convertidas para reais; são referência e NÃO o preço físico pago ao produtor no RS, que tem prêmios, frete e base próprios.
+As cotações são bolsas internacionais (CBOT/CME) convertidas para reais: referência, NÃO o preço físico pago no RS.
 COTAÇÕES: {q}
-CLIMA 7 DIAS (Frederico Westphalen): {w}
+CLIMA 7 DIAS: {w}
 NOTÍCIAS (id [categoria] título):
 """ + "\n".join(nw) + """
 
 Responda SOMENTE JSON, em português do Brasil, neste formato:
-{"resumo":"5 a 8 linhas com os pontos mais importantes do dia para decisão do produtor",
+{"resumo":"5 a 8 linhas com os pontos mais importantes do dia",
 "cenarios":[{"commodity":"Soja|Milho|Trigo|Boi gordo|Boi magro|Leite","vies":"alta|baixa|lateral","confianca":0-100,
-"leitura":"2-3 frases","raciocinio":["motivo 1","motivo 2","motivo 3"],"decisao":"o que o produtor pode considerar (venda, trava, compra de insumo, espera)","fontes":["ids das notícias usadas, ex: n3"]}],
+"leitura":"2-3 frases","raciocinio":["motivo 1","motivo 2"],"decisao":"o que o produtor pode considerar","fontes":["ids, ex: n3"]}],
 "alertas":[{"nivel":"alto|medio|baixo","texto":"risco","fontes":["ids"]}],
 "whatsapp":"mensagem de até 700 caracteres, com emojis, resumindo o dia e o viés de cada commodity"}
 Inclua as 6 commodities em cenarios."""
     msgs = [{"role": "user", "content": prompt}]
-    for model in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+    for model in list_models()[:5]:
         try:
-            return groq(msgs, model)
+            res = call_groq(msgs, model)
+            if res.get("cenarios") or res.get("resumo"):
+                print("IA OK com", model)
+                return res
         except Exception as ex:
             print("erro IA", model, ex)
     return {"erro": "Falha ao gerar análise de IA hoje."}
