@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgroDash</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mu:#8b949e;--g:#3fb950;--r:#f85149;--y:#d29922;--ac:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,sans-serif}
+a{color:var(--ac);text-decoration:none}a:hover{text-decoration:underline}
+header{padding:14px 16px;border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+h1{font-size:20px;margin:0}small,.mu{color:var(--mu)}
+nav{display:flex;gap:6px;overflow-x:auto;padding:10px 16px;border-bottom:1px solid var(--bd);position:sticky;top:0;background:var(--bg);z-index:5}
+nav button,.chip{background:var(--card);color:var(--tx);border:1px solid var(--bd);padding:7px 13px;border-radius:20px;cursor:pointer;white-space:nowrap;font-size:14px}
+nav button.on,.chip.on{background:var(--ac);color:#000;border-color:var(--ac)}
+main{max-width:1100px;margin:auto;padding:16px}
+section{display:none}section.on{display:block}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.tag{padding:2px 9px;border-radius:12px;font-size:12px;font-weight:600}
+.tag.g{background:#23863633;color:var(--g)}.tag.r{background:#f8514933;color:var(--r)}.tag.y{background:#d2992233;color:var(--y)}
+.up{color:var(--g)}.dn{color:var(--r)}.big{font-size:24px;font-weight:700}
+h3{margin:0 0 6px}ul{margin:6px 0;padding-left:20px}
+.news a{display:block;font-weight:600}.news{padding:10px 0;border-bottom:1px solid var(--bd)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+#msgs{min-height:300px;max-height:55vh;overflow-y:auto}
+.m{padding:9px 12px;border-radius:10px;margin:8px 0;white-space:pre-wrap}
+.m.u{background:#1f6feb44;margin-left:15%}.m.b{background:#21262d;margin-right:5%}
+input,textarea{width:100%;background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:10px;font:inherit}
+.row{display:flex;gap:8px}.btn{background:var(--g);color:#000;border:0;border-radius:8px;padding:10px 16px;font-weight:700;cursor:pointer}
+.disc{font-size:12px;color:var(--mu);margin-top:16px}
+</style>
+</head>
+<body>
+<header><div><h1>🌾 AgroDash</h1><small id="upd">Carregando...</small></div><small>Frederico Westphalen · RS</small></header>
+<nav id="tabs">
+<button data-t="resumo" class="on">Resumo</button><button data-t="cen">Cenários</button><button data-t="not">Notícias</button>
+<button data-t="cot">Cotações</button><button data-t="cli">Clima</button><button data-t="chat">Chat IA</button><button data-t="cfg">Config</button>
+</nav>
+<main>
+<section id="resumo" class="on"></section>
+<section id="cen"></section>
+<section id="not"></section>
+<section id="cot"></section>
+<section id="cli"></section>
+<section id="chat">
+<div class="card" id="msgs"><div class="m b">Olá, Jaison! Pergunte sobre cenários, riscos, estratégias de venda ou compra. Respondo com base nas notícias e dados de hoje.</div></div>
+<div class="row"><textarea id="q" rows="2" placeholder="Ex.: Vale travar parte da soja agora? Qual o risco para o milho safrinha?"></textarea><button class="btn" id="send">Enviar</button></div>
+</section>
+<section id="cfg">
+<div class="card"><h3>Chave da IA (Groq)</h3><p class="mu">Necessária só para o Chat. Fica salva apenas neste aparelho.</p>
+<input id="key" type="password" placeholder="gsk_..."><br><br><button class="btn" id="savek">Salvar</button> <span id="ok" class="up"></span></div>
+</section>
+<p class="disc">⚠️ Conteúdo gerado por IA com base em notícias públicas. Não é recomendação financeira. Confirme preços em fontes oficiais antes de decidir.</p>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const url=u=>/^https?:\/\//.test(u)?esc(u):"#";
+let D=null,N={},filt="Todas",hist=[];
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll("#tabs button,section").forEach(e=>e.classList.remove("on"));
+ b.classList.add("on");$("#"+b.dataset.t).classList.add("on");});
+const tag=v=>{const c={alta:"g",baixa:"r",lateral:"y"}[v]||"y";const s={alta:"▲ Alta",baixa:"▼ Baixa",lateral:"► Lateral"}[v]||esc(v);return `<span class="tag ${c}">${s}</span>`};
+const fmtD=d=>d?new Date(d).toLocaleDateString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):"";
+function spark(a){if(!a||a.length<2)return"";const mn=Math.min(...a),mx=Math.max(...a),w=200,h=40;
+ const p=a.map((v,i)=>`${(i/(a.length-1)*w).toFixed(1)},${(h-(v-mn)/((mx-mn)||1)*h).toFixed(1)}`).join(" ");
+ const c=a[a.length-1]>=a[0]?"#3fb950":"#f85149";return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="40"><polyline fill="none" stroke="${c}" stroke-width="2" points="${p}"/></svg>`}
+const src=ids=>(ids||[]).map(i=>N[i]).filter(Boolean).map(n=>`<li><a href="${url(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a> <small>${esc(n.source)}</small></li>`).join("");
+
+function render(){
+ N={};(D.news||[]).forEach(n=>N[n.id]=n);
+ $("#upd").textContent="Atualizado: "+fmtD(D.updated);
+ const ai=D.ai||{};
+ // Resumo
+ let h=`<div class="card"><h3>📋 Resumo do dia</h3><div style="white-space:pre-wrap">${esc(ai.resumo||ai.erro||"Sem análise de IA disponível.")}</div></div>`;
+ if((ai.alertas||[]).length)h+=`<div class="card"><h3>🚨 Alertas</h3>${ai.alertas.map(a=>`<div style="margin:8px 0">${tag(a.nivel==="alto"?"baixa":a.nivel==="medio"?"lateral":"alta").replace(/▲ Alta|▼ Baixa|► Lateral/,esc((a.nivel||"").toUpperCase()))} ${esc(a.texto)}<ul>${src(a.fontes)}</ul></div>`).join("")}</div>`;
+ h+=`<div class="grid">${(D.quotes||[]).map(q=>`<div class="card"><small>${esc(q.name)}</small><div class="big">${q.price!=null?q.price.toLocaleString("pt-BR",{maximumFractionDigits:2}):"—"}</div><small>${esc(q.unit)}</small> <b class="${q.chg>=0?"up":"dn"}">${q.chg!=null?(q.chg>=0?"+":"")+q.chg.toFixed(2)+"%":""}</b>${spark(q.series)}</div>`).join("")}</div>`;
+ $("#resumo").innerHTML=h;
+ // Cenários
+ $("#cen").innerHTML=(ai.cenarios||[]).map(c=>`<div class="card"><div style="display:flex;justify-content:space-between"><h3>${esc(c.commodity)}</h3><div>${tag(c.vies)} <small>confiança ${esc(c.confianca)}%</small></div></div>
+ <p>${esc(c.leitura)}</p>${(c.raciocinio||[]).length?`<b>Raciocínio</b><ul>${c.raciocinio.map(r=>`<li>${esc(r)}</li>`).join("")}</ul>`:""}
+ ${c.decisao?`<p><b>💡 Para o produtor:</b> ${esc(c.decisao)}</p>`:""}${(c.fontes||[]).length?`<b>Fontes usadas</b><ul>${src(c.fontes)}</ul>`:""}</div>`).join("")||`<div class="card">Sem cenários disponíveis.</div>`;
+ // Notícias
+ const cats=["Todas",...new Set((D.news||[]).map(n=>n.commodity))];
+ $("#not").innerHTML=`<div class="chips">${cats.map(c=>`<button class="chip ${c===filt?"on":""}" data-c="${esc(c)}">${esc(c)}</button>`).join("")}</div>`+
+ (D.news||[]).filter(n=>filt==="Todas"||n.commodity===filt).map(n=>`<div class="news"><a href="${url(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a><small>${esc(n.commodity)} · ${esc(n.source)} · ${fmtD(n.published)} · ${esc(n.lang)}</small></div>`).join("");
+ document.querySelectorAll(".chip").forEach(b=>b.onclick=()=>{filt=b.dataset.c;render()});
+ // Cotações
+ $("#cot").innerHTML=`<div class="grid">${(D.quotes||[]).map(q=>`<div class="card"><h3>${esc(q.name)}</h3><div class="big">${q.price!=null?q.price.toLocaleString("pt-BR",{maximumFractionDigits:2}):"indisponível"}</div><small>${esc(q.unit)} · 30 dias</small>${spark(q.series)}</div>`).join("")}</div>
+ <div class="card"><h3>🔗 Fontes oficiais (preço físico, safra e calendário)</h3><ul>
+ <li><a target="_blank" href="https://www.cepea.org.br/br/indicador/">CEPEA/ESALQ – indicadores</a></li>
+ <li><a target="_blank" href="https://www.noticiasagricolas.com.br/cotacoes/">Notícias Agrícolas – cotações</a></li>
+ <li><a target="_blank" href="https://www.conab.gov.br/info-agro/safras">Conab – safras</a></li>
+ <li><a target="_blank" href="https://www.usda.gov/oce/commodity/wasde">USDA – relatório WASDE</a></li>
+ <li><a target="_blank" href="https://www.ibge.gov.br/estatisticas/economicas/agricultura-e-pecuaria/">IBGE – LSPA</a></li>
+ <li><a target="_blank" href="https://www.emater.tche.br/site/">Emater/RS</a></li>
+ <li><a target="_blank" href="https://www.b3.com.br/pt_br/market-data-e-indices/servicos-de-dados/market-data/consultas/mercado-de-derivativos/precos-referenciais/">B3 – boi gordo</a></li></ul></div>`;
+ // Clima
+ const w=(D.weather||{}).days||[];
+ $("#cli").innerHTML=`<div class="card"><h3>🌦️ Frederico Westphalen – 7 dias</h3></div><div class="grid">${w.map(d=>`<div class="card"><b>${new Date(d.date+"T12:00").toLocaleDateString("pt-BR",{weekday:"short",day:"2-digit",month:"2-digit"})}</b><div>🌡️ ${d.tmin}° / ${d.tmax}°C</div><div>🌧️ ${d.rain} mm <small>(${d.prob??"-"}%)</small></div></div>`).join("")||"Clima indisponível."}</div>`;
+}
+async function load(){
+ try{const r=await fetch("data.json?"+Date.now());if(!r.ok)throw 0;D=await r.json();render()}
+ catch(e){$("#upd").textContent="Dados ainda não gerados. Rode a atualização (passo 7).";}
+}
+load();
+// Config
+$("#key").value=localStorage.getItem("gk")||"";
+$("#savek").onclick=()=>{localStorage.setItem("gk",$("#key").value.trim());$("#ok").textContent="Salvo ✓"};
+// Chat
+function addMsg(c,t){const d=document.createElement("div");d.className="m "+c;d.textContent=t;$("#msgs").appendChild(d);$("#msgs").scrollTop=1e9;return d}
+async function send(){
+ const q=$("#q").value.trim();if(!q)return;
+ const key=localStorage.getItem("gk");if(!key){addMsg("b","Configure sua chave Groq na aba Config.");return}
+ if(!D){addMsg("b","Dados ainda não carregados.");return}
+ $("#q").value="";addMsg("u",q);hist.push({role:"user",content:q});
+ const ai=D.ai||{};
+ const ctx=`DATA: ${D.updated}
+COTAÇÕES: ${(D.quotes||[]).map(x=>`${x.name} ${x.price} ${x.unit} (${x.chg?.toFixed?.(2)}%)`).join("; ")}
+CLIMA: ${((D.weather||{}).days||[]).map(d=>`${d.date}: ${d.tmin}-${d.tmax}°C, ${d.rain}mm`).join("; ")}
+ANÁLISE DO DIA: ${JSON.stringify(ai.cenarios||[]).slice(0,3500)}
+NOTÍCIAS:
+${(D.news||[]).slice(0,60).map(n=>`- [${n.commodity}] ${n.title} (${n.source})`).join("\n")}`;
+ const sys=`Você é um analista sênior de commodities agrícolas assessorando um produtor rural de Frederico Westphalen (RS), Brasil, que decide sobre venda/travas de preço, insumos, plantio e investimento em soja, milho, trigo, boi gordo, boi magro e leite. Responda em português do Brasil, de forma objetiva. Use SOMENTE os dados abaixo e conhecimento geral de mercado; não invente preços. Explique o raciocínio, cite as notícias usadas, indique grau de confiança e riscos. Lembre que não é recomendação financeira definitiva.\n\n${ctx}`;
+ const el=addMsg("b","Analisando...");
+ try{
+  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+key},
+  body:JSON.stringify({model:"llama-3.3-70b-versatile",temperature:.4,max_tokens:1500,messages:[{role:"system",content:sys},...hist.slice(-8)]})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error?.message||r.status);
+  const t=j.choices[0].message.content;el.textContent=t;hist.push({role:"assistant",content:t});
+ }catch(e){el.textContent="Erro: "+e.message}
+}
+$("#send").onclick=send;
+$("#q").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}});
+</script>
+</body>
+</html>
